@@ -8,7 +8,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -38,6 +40,7 @@ object ModelScopeMarket {
     private const val FORMATS_CACHE_FILE = "ms_formats_v1.json"
     private const val SNAPSHOT_CACHE_FILE = "ms_catalog_v1.json"
     private val EXCLUDED_SUFFIXES = listOf("-npu", "-opencl")
+    private val discoverMutex = Mutex()
 
     data class MsRepository(
         val id: String,
@@ -96,7 +99,10 @@ object ModelScopeMarket {
      */
     suspend fun discover(context: Context, client: OkHttpClient, gson: Gson): List<MsRepository> =
         withContext(Dispatchers.IO) {
-            try {
+            // Serialize concurrent callers (background refresh and market load) so we
+            // don't issue two overlapping catalog downloads.
+            discoverMutex.withLock {
+                try {
                 val cacheDir = File(context.filesDir, "modelscope_market").apply { mkdirs() }
                 val formatsFile = File(cacheDir, FORMATS_CACHE_FILE)
                 val snapshotFile = File(cacheDir, SNAPSHOT_CACHE_FILE)
@@ -187,6 +193,7 @@ object ModelScopeMarket {
                     Log.w(TAG, "snapshot fallback failed too", inner)
                 }
                 emptyList()
+                }
             }
         }
 

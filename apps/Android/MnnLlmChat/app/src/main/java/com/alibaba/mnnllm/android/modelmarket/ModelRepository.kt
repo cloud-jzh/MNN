@@ -133,7 +133,7 @@ object ModelRepository {
                         val assetsVersion = assetsData.version
                         
                         if (isVersionLower(networkVersion, assetsVersion)) {
-                            val config = convertToConfig(assetsData)
+                            val config = convertToConfig(mergeDynamicModels(assetsData))
                             cachedModelMarketData = config
                             isNetworkRequestAttempted = true
                             return@withContext config
@@ -160,7 +160,7 @@ object ModelRepository {
                     val cacheVersion = cacheData.version
                     val assetsVersion = assetsData.version
                     if (isVersionLower(cacheVersion, assetsVersion)) {
-                        val config = convertToConfig(assetsData)
+                        val config = convertToConfig(mergeDynamicModels(assetsData))
                         cachedModelMarketData = config
                         return@withContext config
                     }
@@ -176,7 +176,7 @@ object ModelRepository {
 
             // If cache also failed, fallback to assets
             if (assetsData != null) {
-                val config = convertToConfig(assetsData)
+                val config = convertToConfig(mergeDynamicModels(assetsData))
                 cachedModelMarketData = config
                 Log.i(
                     TAG,
@@ -239,7 +239,7 @@ object ModelRepository {
                     val networkVersion = networkData.version ?: "0"
                     val assetsVersion = assetsData.version
                     if (isVersionLower(networkVersion, assetsVersion)) {
-                        val config = convertToConfig(assetsData)
+                        val config = convertToConfig(mergeDynamicModels(assetsData))
                         cachedModelMarketData = config
                         isNetworkRequestAttempted = true
                         return@withContext config
