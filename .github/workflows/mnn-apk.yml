@@ -15,6 +15,7 @@ on:
     paths:
       - ".github/workflows/mnn-apk.yml"
       - "apps/Android/MnnLlmChat/app/src/main/assets/model_market.json"
+      - "apps/Android/MnnLlmChat/app/src/main/assets/extra_market_sources.json"
       - "apps/Android/MnnLlmChat/app/src/main/java/com/alibaba/mnnllm/android/modelmarket/**"
 
 permissions:

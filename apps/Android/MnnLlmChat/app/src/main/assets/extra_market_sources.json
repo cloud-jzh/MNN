@@ -1,0 +1,5 @@
+{
+    "owners": ["huangzhengxiang"],
+    "repos": [],
+    "excludedKeywords": ["tts", "embedding", "rerank"]
+}

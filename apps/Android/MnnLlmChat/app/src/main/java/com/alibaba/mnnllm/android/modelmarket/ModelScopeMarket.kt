@@ -19,12 +19,16 @@ import java.io.File
 import java.util.Collections
 
 /**
- * Discovers runnable models published under the MNN organization on ModelScope at runtime,
- * so newly released models appear in the market without waiting for a market-config update.
+ * Discovers runnable MNN-format models on ModelScope at runtime, so newly released
+ * models appear in the market without waiting for a market-config update.
  *
- * Port of the iOS ModelScopeMarket (alibaba/MNN PR #5132):
+ * Port of the iOS ModelScopeMarket (alibaba/MNN PR #5132), extended with a
+ * remotely-configurable source list:
  *  - paginate the openapi catalog for owner=MNN
- *  - keep eligible repositories (not gated, <= 16GB, no -npu/-opencl suffix)
+ *  - plus any owners / explicit repos listed in extra_market_sources.json
+ *    (fetched from a remote JSON so new sources need no app update)
+ *  - keep eligible repositories (not gated, <= 16GB, no -npu/-opencl suffix,
+ *    and not TTS/embedding/reranker packages, which are not chat models)
  *  - validate package layout via the repo file list, cached per revision
  *  - persist a snapshot of the last good result and fall back to it when offline
  */
@@ -35,11 +39,25 @@ object ModelScopeMarket {
     private const val FILES_URL = "https://modelscope.cn/api/v1/models/%s/repo/files?Root=&Revision=master"
     private const val PAGE_SIZE = 50
     private const val MAX_PAGES = 20
+    private const val EXTRA_OWNER_MAX_PAGES = 4
     private const val MAX_FILE_SIZE_BYTES = 16L * 1024 * 1024 * 1024
     private const val CHECK_CONCURRENCY = 4
     private const val FORMATS_CACHE_FILE = "ms_formats_v1.json"
     private const val SNAPSHOT_CACHE_FILE = "ms_catalog_v1.json"
+    private const val EXTRA_SOURCES_ASSET = "extra_market_sources.json"
+    private const val EXTRA_SOURCES_CACHE_FILE = "ms_extra_sources_v1.json"
+
+    // Editable without an app update: add owners or single repos on GitHub and the
+    // market picks them up on the next refresh.
+    private val EXTRA_SOURCES_REMOTE_URLS = listOf(
+        "https://cdn.jsdelivr.net/gh/cloud-jzh/MNN@build-apk/apps/Android/MnnLlmChat/app/src/main/assets/extra_market_sources.json",
+        "https://raw.githubusercontent.com/cloud-jzh/MNN/build-apk/apps/Android/MnnLlmChat/app/src/main/assets/extra_market_sources.json"
+    )
+
+    /** Packages that pass the llm layout check but are not chat models. */
+    private val DEFAULT_EXCLUDED_KEYWORDS = listOf("tts", "embedding", "rerank")
     private val EXCLUDED_SUFFIXES = listOf("-npu", "-opencl")
+
     private val discoverMutex = Mutex()
 
     data class MsRepository(
@@ -49,22 +67,29 @@ object ModelScopeMarket {
         val gated: Boolean = false
     ) {
         val name: String
-            get() = if (id.startsWith("MNN/")) id.removePrefix("MNN/") else id
+            get() = id.substringAfter('/', "")
 
         /** Mirrors the iOS eligibility filter, deliberately generous. */
-        val eligible: Boolean
-            get() {
-                if (!id.startsWith("MNN/") || name.isEmpty() || name == "." || name == "..") return false
-                if (gated) return false
-                if (fileSize <= 0L || fileSize > MAX_FILE_SIZE_BYTES) return false
-                val lower = name.lowercase()
-                return EXCLUDED_SUFFIXES.none { lower.endsWith(it) }
-            }
+        fun isEligible(excludedKeywords: List<String>): Boolean {
+            if (name.isEmpty() || name == "." || name == "..") return false
+            if (gated) return false
+            if (fileSize <= 0L || fileSize > MAX_FILE_SIZE_BYTES) return false
+            val lower = name.lowercase()
+            if (excludedKeywords.any { lower.contains(it) }) return false
+            return EXCLUDED_SUFFIXES.none { lower.endsWith(it) }
+        }
 
         /** Rough parameter-count estimate from package size (INT4 is about 0.5 bytes per param). */
         val estimatedParamsB: Double
             get() = kotlin.math.round(fileSize * 2.0 / 1e9 * 10.0) / 10.0
     }
+
+    /** Remote-editable discovery sources (extra_market_sources.json). */
+    private class ExtraSources(
+        val owners: List<String> = emptyList(),
+        val repos: List<String> = emptyList(),
+        val excludedKeywords: List<String> = DEFAULT_EXCLUDED_KEYWORDS
+    )
 
     private class FormatCheck(
         val revision: String = "",
@@ -87,14 +112,14 @@ object ModelScopeMarket {
         val data: CatalogContents? = null
     )
 
-    private class FileEntry(val Name: String = "")
+    private class FileEntry(val Name: String = "", val Size: Long = 0)
 
     private class FileListData(val Files: List<FileEntry> = emptyList())
 
     private class FileListResponse(val Data: FileListData? = null)
 
     /**
-     * Returns the currently runnable MNN-org repositories, sorted by id.
+     * Returns the currently runnable MNN-format repositories, newest first.
      * Never throws: on failure it returns the persisted snapshot, else an empty list.
      */
     suspend fun discover(context: Context, client: OkHttpClient, gson: Gson): List<MsRepository> =
@@ -103,109 +128,179 @@ object ModelScopeMarket {
             // don't issue two overlapping catalog downloads.
             discoverMutex.withLock {
                 try {
-                val cacheDir = File(context.filesDir, "modelscope_market").apply { mkdirs() }
-                val formatsFile = File(cacheDir, FORMATS_CACHE_FILE)
-                val snapshotFile = File(cacheDir, SNAPSHOT_CACHE_FILE)
+                    val extraSources = loadExtraSources(context, client, gson)
+                    val cacheDir = File(context.filesDir, "modelscope_market").apply { mkdirs() }
+                    val formatsFile = File(cacheDir, FORMATS_CACHE_FILE)
+                    val snapshotFile = File(cacheDir, SNAPSHOT_CACHE_FILE)
 
-                // 1. Catalog: paginate the openapi list for owner=MNN.
-                val repositories = LinkedHashMap<String, MsRepository>()
-                var pageNumber = 1
-                var totalCount = 0
-                while (pageNumber <= MAX_PAGES) {
-                    val url = "$CATALOG_URL?owner=MNN&page_size=$PAGE_SIZE&page_number=$pageNumber"
-                    val page = getJson(client, gson, url, CatalogPage::class.java)
-                        ?: throw IllegalStateException("catalog page $pageNumber request failed")
-                    val contents = page.data ?: throw IllegalStateException("catalog page $pageNumber malformed")
-                    if (contents.page_number != pageNumber) {
-                        throw IllegalStateException("catalog page $pageNumber out of order")
+                    // 1. Catalogs: owner=MNN plus the configured extra owners.
+                    val repositories = LinkedHashMap<String, MsRepository>()
+                    var totalCount = 0
+                    var mnnCatalogSeen = false
+                    for (owner in listOf("MNN") + extraSources.owners) {
+                        var pageNumber = 1
+                        val ownerMaxPages = if (owner == "MNN") MAX_PAGES else EXTRA_OWNER_MAX_PAGES
+                        while (pageNumber <= ownerMaxPages) {
+                            val url = "$CATALOG_URL?owner=$owner&page_size=$PAGE_SIZE&page_number=$pageNumber"
+                            val page = getJson(client, gson, url, CatalogPage::class.java) ?: break
+                            val contents = page.data ?: break
+                            if (contents.page_number != pageNumber) break
+                            if (owner == "MNN") {
+                                totalCount = contents.total_count
+                                mnnCatalogSeen = true
+                            }
+                            contents.models?.forEach { repo ->
+                                if (repo.isEligible(extraSources.excludedKeywords)) repositories[repo.id] = repo
+                            }
+                            if (pageNumber * PAGE_SIZE >= contents.total_count) break
+                            pageNumber++
+                        }
                     }
-                    totalCount = contents.total_count
-                    contents.models?.forEach { if (it.eligible) repositories[it.id] = it }
-                    if (pageNumber * PAGE_SIZE >= totalCount) break
-                    pageNumber++
-                }
+                    // If even the primary catalog is unreachable, fail into the snapshot
+                    // fallback below instead of returning an empty list.
+                    if (!mnnCatalogSeen) {
+                        throw IllegalStateException("MNN catalog unavailable")
+                    }
 
-                val candidates = repositories.values.filter { it.eligible }
+                    // 2. Explicit single repos from the remote list (built from their file list
+                    //    since the catalog API has no per-repo lookup).
+                    for (repoId in extraSources.repos) {
+                        if (repositories.containsKey(repoId)) continue
+                        val files = fetchFiles(client, gson, repoId) ?: continue
+                        val total = files.sumOf { it.Size }
+                        if (total <= 0L || total > MAX_FILE_SIZE_BYTES) continue
+                        val signature = files.joinToString("|") { "${it.Name}:${it.Size}" }.hashCode().toString()
+                        repositories[repoId] = MsRepository(repoId, lastModified = signature, fileSize = total)
+                    }
 
-                // 2. Format checks via the repo file list, cached per revision.
-                val checks: HashMap<String, FormatCheck> = if (formatsFile.exists()) {
-                    try {
-                        gson.fromJson(formatsFile.readText(), FormatCheckMap::class.java)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "unreadable format cache, re-validating", e)
+                    val candidates = repositories.values.filter { it.isEligible(extraSources.excludedKeywords) }
+
+                    // 3. Format checks via the repo file list, cached per revision.
+                    val checks: HashMap<String, FormatCheck> = if (formatsFile.exists()) {
+                        try {
+                            gson.fromJson(formatsFile.readText(), FormatCheckMap::class.java)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "unreadable format cache, re-validating", e)
+                            FormatCheckMap()
+                        }
+                    } else {
                         FormatCheckMap()
                     }
-                } else {
-                    FormatCheckMap()
-                }
 
-                val unknown = candidates.filter { checks[it.id]?.revision != it.lastModified }
-                if (unknown.isNotEmpty()) {
-                    val semaphore = Semaphore(CHECK_CONCURRENCY)
-                    val updated = Collections.synchronizedMap(HashMap<String, FormatCheck>())
-                    coroutineScope {
-                        unknown.map { repo ->
-                            async {
-                                semaphore.withPermit {
-                                    val supported = fetchSupported(client, gson, repo)
-                                    if (supported != null) {
-                                        updated[repo.id] = FormatCheck(repo.lastModified, supported)
+                    val unknown = candidates.filter { checks[it.id]?.revision != it.lastModified }
+                    if (unknown.isNotEmpty()) {
+                        val semaphore = Semaphore(CHECK_CONCURRENCY)
+                        val updated = Collections.synchronizedMap(HashMap<String, FormatCheck>())
+                        coroutineScope {
+                            unknown.map { repo ->
+                                async {
+                                    semaphore.withPermit {
+                                        val supported = fetchSupported(client, gson, repo)
+                                        if (supported != null) {
+                                            updated[repo.id] = FormatCheck(repo.lastModified, supported)
+                                        }
                                     }
                                 }
-                            }
-                        }.awaitAll()
+                            }.awaitAll()
+                        }
+                        checks.putAll(updated)
+                        try {
+                            formatsFile.writeText(gson.toJson(checks))
+                        } catch (e: Exception) {
+                            Log.w(TAG, "failed to persist format checks", e)
+                        }
                     }
-                    checks.putAll(updated)
-                    try {
-                        formatsFile.writeText(gson.toJson(checks))
-                    } catch (e: Exception) {
-                        Log.w(TAG, "failed to persist format checks", e)
-                    }
-                }
 
-                // 3. Keep only candidates verified for the current revision. A repo whose
-                //    file-list request failed stays unverified and is retried next time.
-                val result = candidates.filter { repo ->
-                    val check = checks[repo.id]
-                    check != null && check.revision == repo.lastModified && check.supported
-                }.sortedBy { it.id }
+                    // 4. Keep only candidates verified for the current revision. A repo whose
+                    //    file-list request failed stays unverified and is retried next time.
+                    val result = candidates.filter { repo ->
+                        val check = checks[repo.id]
+                        check != null && check.revision == repo.lastModified && check.supported
+                    }.sortedWith(compareByDescending<MsRepository> { it.lastModified }.thenBy { it.id })
 
-                // 4. Persist the snapshot once every candidate has been verified.
-                if (candidates.all { checks[it.id]?.revision == it.lastModified }) {
+                    // 5. Persist the snapshot once every candidate has been verified.
+                    if (result.isNotEmpty() && candidates.all { checks[it.id]?.revision == it.lastModified }) {
+                        try {
+                            snapshotFile.writeText(gson.toJson(result))
+                        } catch (e: Exception) {
+                            Log.w(TAG, "failed to persist snapshot", e)
+                        }
+                    }
+                    Log.i(
+                        TAG,
+                        "ModelScope catalog: owners=${extraSources.owners.size + 1} total=$totalCount " +
+                            "eligible=${candidates.size} runnable=${result.size}"
+                    )
+                    result
+                } catch (e: Exception) {
+                    Log.w(TAG, "ModelScope discovery failed, falling back to snapshot", e)
                     try {
-                        snapshotFile.writeText(gson.toJson(result))
-                    } catch (e: Exception) {
-                        Log.w(TAG, "failed to persist snapshot", e)
+                        val snapshotFile = File(File(context.filesDir, "modelscope_market"), SNAPSHOT_CACHE_FILE)
+                        if (snapshotFile.exists()) {
+                            val snapshot: List<MsRepository>? =
+                                gson.fromJson(snapshotFile.readText(), MsRepositoryList::class.java)
+                            if (!snapshot.isNullOrEmpty()) return@withLock snapshot
+                        }
+                    } catch (inner: Exception) {
+                        Log.w(TAG, "snapshot fallback failed too", inner)
                     }
-                }
-                Log.i(TAG, "ModelScope catalog: total=$totalCount eligible=${candidates.size} runnable=${result.size}")
-                result
-            } catch (e: Exception) {
-                Log.w(TAG, "ModelScope discovery failed, falling back to snapshot", e)
-                try {
-                    val snapshotFile = File(File(context.filesDir, "modelscope_market"), SNAPSHOT_CACHE_FILE)
-                    if (snapshotFile.exists()) {
-                        val snapshot: List<MsRepository>? =
-                            gson.fromJson(snapshotFile.readText(), MsRepositoryList::class.java)
-                        if (!snapshot.isNullOrEmpty()) return@withContext snapshot
-                    }
-                } catch (inner: Exception) {
-                    Log.w(TAG, "snapshot fallback failed too", inner)
-                }
-                emptyList()
+                    emptyList()
                 }
             }
         }
 
+    /** Remote-editable discovery sources: remote JSON first, then cache, then bundled asset. */
+    private fun loadExtraSources(context: Context, client: OkHttpClient, gson: Gson): ExtraSources {
+        for (url in EXTRA_SOURCES_REMOTE_URLS) {
+            try {
+                val body = getString(client, url) ?: continue
+                val parsed = gson.fromJson(body, ExtraSources::class.java) ?: continue
+                if (parsed.owners.isNullOrEmpty() && parsed.repos.isNullOrEmpty()) continue
+                persistExtraSources(context, gson, parsed)
+                return parsed
+            } catch (e: Exception) {
+                Log.w(TAG, "extra sources fetch failed: $url", e)
+            }
+        }
+        try {
+            val cacheFile = File(File(context.filesDir, "modelscope_market"), EXTRA_SOURCES_CACHE_FILE)
+            if (cacheFile.exists()) {
+                val parsed = gson.fromJson(cacheFile.readText(), ExtraSources::class.java)
+                if (parsed != null) return parsed
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "extra sources cache unreadable", e)
+        }
+        try {
+            val text = context.assets.open(EXTRA_SOURCES_ASSET).bufferedReader().use { it.readText() }
+            val parsed = gson.fromJson(text, ExtraSources::class.java)
+            if (parsed != null) return parsed
+        } catch (e: Exception) {
+            Log.w(TAG, "bundled extra sources unreadable", e)
+        }
+        return ExtraSources(owners = listOf("huangzhengxiang"))
+    }
+
+    private fun persistExtraSources(context: Context, gson: Gson, sources: ExtraSources) {
+        try {
+            val cacheDir = File(context.filesDir, "modelscope_market").apply { mkdirs() }
+            File(cacheDir, EXTRA_SOURCES_CACHE_FILE).writeText(gson.toJson(sources))
+        } catch (e: Exception) {
+            Log.w(TAG, "failed to persist extra sources", e)
+        }
+    }
+
     /** True when the repo contains a package layout the app can load; null when unknown. */
     private fun fetchSupported(client: OkHttpClient, gson: Gson, repo: MsRepository): Boolean? {
+        val files = fetchFiles(client, gson, repo.id) ?: return null
+        return supportsPackage(repo.name, files.map { it.Name }.toSet())
+    }
+
+    private fun fetchFiles(client: OkHttpClient, gson: Gson, repoId: String): List<FileEntry>? {
         return try {
-            val response = getJson(client, gson, FILES_URL.format(repo.id), FileListResponse::class.java)
-                ?: return null
-            val files = response.Data?.Files?.map { it.Name }?.toSet() ?: return null
-            supportsPackage(repo.name, files)
+            getJson(client, gson, FILES_URL.format(repoId), FileListResponse::class.java)?.Data?.Files
         } catch (e: Exception) {
-            Log.w(TAG, "file list fetch failed for ${repo.id}", e)
+            Log.w(TAG, "file list fetch failed for $repoId", e)
             null
         }
     }
@@ -224,12 +319,21 @@ object ModelScopeMarket {
     }
 
     private fun <T> getJson(client: OkHttpClient, gson: Gson, url: String, type: Class<T>): T? {
+        val body = getString(client, url) ?: return null
+        return try {
+            gson.fromJson(body, type)
+        } catch (e: Exception) {
+            Log.w(TAG, "malformed JSON from $url", e)
+            null
+        }
+    }
+
+    private fun getString(client: OkHttpClient, url: String): String? {
         return try {
             val request = Request.Builder().url(url).header("Cache-Control", "no-cache").build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return null
-                val body = response.body?.string() ?: return null
-                gson.fromJson(body, type)
+                response.body?.string()
             }
         } catch (e: Exception) {
             Log.w(TAG, "request failed: $url", e)
