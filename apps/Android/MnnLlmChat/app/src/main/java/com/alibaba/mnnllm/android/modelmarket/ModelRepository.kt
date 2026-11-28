@@ -140,7 +140,7 @@ object ModelRepository {
                         }
                     }
                     
-                    val config = convertToConfig(networkData)
+                    val config = convertToConfig(mergeDynamicModels(networkData))
                     cachedModelMarketData = config
                     saveCacheToFile(networkData)
                     isNetworkRequestAttempted = true
@@ -245,7 +245,7 @@ object ModelRepository {
                         return@withContext config
                     }
                 }
-                val config = convertToConfig(networkData)
+                val config = convertToConfig(mergeDynamicModels(networkData))
                 cachedModelMarketData = config
                 saveCacheToFile(networkData)
                 isNetworkRequestAttempted = true
@@ -366,8 +366,15 @@ object ModelRepository {
         val currentAppVersion = AppUtils.getAppVersionName(context)
         
         
-        return@withContext models.filter { 
-            if (!it.sources.containsKey(selectedSource)) {
+        return@withContext models.filter {
+            // Fall back to ModelScope when the selected provider is unavailable for this
+            // model (mirrors iOS: use ModelScope downloads when another source is unavailable).
+            val availableSource = when {
+                it.sources.containsKey(selectedSource) -> selectedSource
+                it.sources.containsKey("ModelScope") -> "ModelScope"
+                else -> null
+            }
+            if (availableSource == null) {
                 return@filter false
             }
             if (!isAppVersionSupported(currentAppVersion, it.minAppVersion)) {
@@ -379,9 +386,10 @@ object ModelRepository {
             }
             true
         }.onEach { item ->
-            item.currentSource = selectedSource
-            item.currentRepoPath = item.sources[selectedSource]!!
-            item.modelId = "$selectedSource/${item.sources[selectedSource]!!}"
+            val source = if (item.sources.containsKey(selectedSource)) selectedSource else "ModelScope"
+            item.currentSource = source
+            item.currentRepoPath = item.sources[source]!!
+            item.modelId = "$source/${item.sources[source]!!}"
             
             // Save file_size to DownloadPersistentData if available
             if (item.fileSize > 0) {
@@ -415,6 +423,40 @@ object ModelRepository {
         )
     }
 
+
+    /**
+     * Merge runtime-discovered MNN-org models from ModelScope into the static market data.
+     * Curated entries win on name/repo conflicts; dynamic entries are prepended so newly
+     * published models show up without waiting for a market-config update.
+     * Falls back to the static list on any failure.
+     */
+    private suspend fun mergeDynamicModels(data: ModelMarketData): ModelMarketData = withContext(Dispatchers.IO) {
+        try {
+            val dynamic = ModelScopeMarket.discover(context, httpClient, gson)
+            if (dynamic.isEmpty()) return@withContext data
+            val existingNames = data.models.map { it.modelName }.toHashSet()
+            val existingRepos = data.models.flatMap { it.sources.values }.toHashSet()
+            val extras = dynamic
+                .filter { it.modelName !in existingNames && it.id !in existingRepos }
+                .map { repo ->
+                    ModelMarketItem(
+                        modelName = repo.name,
+                        vendor = "MNN",
+                        sizeB = repo.estimatedParamsB,
+                        tags = emptyList(),
+                        categories = listOf("chat"),
+                        sources = mapOf("ModelScope" to repo.id),
+                        fileSize = repo.fileSize
+                    )
+                }
+            Log.i(TAG, "ModelScope dynamic market: discovered=${dynamic.size}, merged=${extras.size}")
+            if (extras.isEmpty()) return@withContext data
+            data.copy(models = extras + data.models)
+        } catch (e: Exception) {
+            Log.w(TAG, "ModelScope dynamic market merge failed, using static list", e)
+            data
+        }
+    }
 
     /**
      * Determine the model type
