@@ -1,0 +1,92 @@
+name: Build MNN Chat APK
+
+# 用法：Actions → 选这个工作流 → Run workflow，填要编的仓库和 ref（默认编上游 alibaba/MNN 的 master）
+# 改动本文件并推送时也会自动跑一次（编上游 master）
+on:
+  workflow_dispatch:
+    inputs:
+      mnn_repo:
+        description: "MNN repo (owner/name). Use cloud-jzh/MNN to build code changed in this fork"
+        required: true
+        default: "alibaba/MNN"
+      mnn_ref:
+        description: "ref of that repo (branch / tag / commit), e.g. master or 3.6.2"
+        required: true
+        default: "master"
+  push:
+    paths:
+      - ".github/workflows/mnn-apk.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # 与 MNN/apps/Android/MnnLlmChat/app/build.gradle 里的 ndkVersion 保持一致
+      NDK_VERSION: "27.2.12479018"
+      # 与 apps/Android/MnnLlmChat/README_CN.md「开发」一节的参数一致
+      MNN_FLAGS: >-
+        -DMNN_LOW_MEMORY=true
+        -DMNN_CPU_WEIGHT_DEQUANT_GEMM=true
+        -DMNN_BUILD_LLM=true
+        -DMNN_SUPPORT_TRANSFORMER_FUSE=true
+        -DMNN_ARM82=true
+        -DMNN_USE_LOGCAT=true
+        -DMNN_OPENCL=true
+        -DLLM_SUPPORT_VISION=true
+        -DMNN_BUILD_OPENCV=true
+        -DMNN_IMGCODECS=true
+        -DLLM_SUPPORT_AUDIO=true
+        -DMNN_BUILD_AUDIO=true
+        -DMNN_BUILD_DIFFUSION=ON
+        -DMNN_SEP_BUILD=OFF
+        -DCMAKE_INSTALL_PREFIX=.
+    steps:
+      # push 事件没有 inputs，此时回落到上游 master
+      - name: Check out MNN source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.mnn_repo || 'alibaba/MNN' }}
+          ref: ${{ inputs.mnn_ref || 'master' }}
+          path: MNN
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install NDK
+        run: |
+          yes | sdkmanager "ndk;${NDK_VERSION}" > /dev/null
+          test -f "$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake"
+
+      # 产物：MNN/project/android/build_64/lib/libMNN.so，App 工程的 CMake 写死从这个路径链接
+      - name: Build MNN engine (arm64)
+        working-directory: MNN/project/android
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          mkdir -p build_64 && cd build_64
+          ../build_64.sh "$MNN_FLAGS"
+          make install
+
+      # 与官方发版脚本（apps/Android/MnnLlmChat/scripts/release.sh）编的是同一个目标
+      - name: Build APK
+        working-directory: MNN/apps/Android/MnnLlmChat
+        run: ./gradlew assembleStandardDebug --no-daemon
+
+      - name: Collect APK
+        run: |
+          SHA=$(git -C MNN rev-parse --short HEAD)
+          cp MNN/apps/Android/MnnLlmChat/app/build/outputs/apk/standard/debug/app-standard-debug.apk "MNN-Chat-${SHA}.apk"
+          ls -la MNN-Chat-*.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MNN-Chat-apk
+          path: MNN-Chat-*.apk
+          retention-days: 14
