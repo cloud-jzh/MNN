@@ -80,7 +80,17 @@ jobs:
       # 与官方发版脚本（apps/Android/MnnLlmChat/scripts/release.sh）编的是同一个目标
       - name: Build APK
         working-directory: MNN/apps/Android/MnnLlmChat
-        run: ./gradlew assembleStandardDebug --no-daemon
+        run: |
+          ./gradlew assembleStandardDebug --no-daemon 2>&1 | tee gradle-build.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gradle-build-log
+          path: MNN/apps/Android/MnnLlmChat/gradle-build.log
+          retention-days: 7
 
       - name: Collect APK
         run: |

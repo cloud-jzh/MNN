@@ -437,7 +437,7 @@ object ModelRepository {
             val existingNames = data.models.map { it.modelName }.toHashSet()
             val existingRepos = data.models.flatMap { it.sources.values }.toHashSet()
             val extras = dynamic
-                .filter { it.modelName !in existingNames && it.id !in existingRepos }
+                .filter { it.name !in existingNames && it.id !in existingRepos }
                 .map { repo ->
                     ModelMarketItem(
                         modelName = repo.name,
