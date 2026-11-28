@@ -1,5 +1,5 @@
 {
-    "version": "22",
+    "version": "23",
     "tagTranslations": {
         "Vision": "图像理解",
         "Video": "视频理解",
@@ -44,6 +44,20 @@
         "Lingshu"
     ],
     "models": [
+        {
+            "modelName": "MNN-Pocket-0.3B-MNN",
+            "tags": [],
+            "categories": [
+                "chat",
+                "recommended"
+            ],
+            "sources": {
+                "ModelScope": "MNN/MNN-Pocket-0.3B-MNN"
+            },
+            "size_gb": 0.16,
+            "vendor": "MNN",
+            "file_size": 174178850
+        },
         {
             "modelName": "gemma-4-E2B-it-MNN",
             "tags": [

@@ -1,5 +1,5 @@
 # 用法：Actions → 选这个工作流 → Run workflow，填要编的仓库和 ref（默认编上游 alibaba/MNN 的 master）
-# 改动本文件并推送时也会自动跑一次（编上游 master）
+# 推送改动到本仓库任意分支也会自动触发（编推送的那个分支，用于编 fork 自己改过的代码）
 on:
   workflow_dispatch:
     inputs:
@@ -14,6 +14,7 @@ on:
   push:
     paths:
       - ".github/workflows/mnn-apk.yml"
+      - "apps/Android/MnnLlmChat/app/src/main/assets/model_market.json"
 
 permissions:
   contents: read
@@ -41,12 +42,12 @@ jobs:
         -DMNN_SEP_BUILD=OFF
         -DCMAKE_INSTALL_PREFIX=.
     steps:
-      # push 事件没有 inputs，此时回落到上游 master
+      # 手动运行时按 inputs 编指定仓库/ref；push 触发时编 fork 里被推送的那个分支
       - name: Check out MNN source
         uses: actions/checkout@v7
         with:
-          repository: ${{ inputs.mnn_repo || 'alibaba/MNN' }}
-          ref: ${{ inputs.mnn_ref || 'master' }}
+          repository: ${{ inputs.mnn_repo || github.repository }}
+          ref: ${{ inputs.mnn_ref || github.ref }}
           path: MNN
 
       - name: Set up JDK 17
