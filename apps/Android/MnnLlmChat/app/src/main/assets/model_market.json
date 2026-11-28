@@ -1,5 +1,5 @@
 {
-    "version": "23",
+    "version": "24",
     "tagTranslations": {
         "Vision": "图像理解",
         "Video": "视频理解",
@@ -44,6 +44,21 @@
         "Lingshu"
     ],
     "models": [
+        {
+            "modelName": "Qwen3-ASR-0.6B-INT8-MNN",
+            "tags": [
+                "Audio"
+            ],
+            "categories": [
+                "chat"
+            ],
+            "sources": {
+                "ModelScope": "huangzhengxiang/Qwen3-ASR-0.6B-INT8-MNN"
+            },
+            "size_gb": 0.6,
+            "vendor": "Qwen",
+            "file_size": 1325870714
+        },
         {
             "modelName": "MNN-Pocket-0.3B-MNN",
             "tags": [],
